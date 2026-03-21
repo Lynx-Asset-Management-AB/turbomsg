@@ -214,6 +214,38 @@ Both the TypeScript and Python clients use the same protocol:
 
 Any language can participate by implementing this protocol against the same S3 bucket.
 
+### Python events (producer/consumer)
+
+A protocol-compatible Python producer and consumer live in `python/turbomsg_events.py`.
+
+```python
+from turbomsg_events import Producer, Consumer
+
+# Publish an event
+producer = Producer(bucket="my-queue-bucket", profile="ai-sandbox", region="eu-north-1")
+event_id = producer.publish("ducklake.ship.completed", {
+    "catalog": "public.ducklake",
+    "table": "minutebars",
+    "rows_written": 137015806,
+})
+
+# Consume events
+consumer = Consumer(
+    bucket="my-queue-bucket",
+    topic="ducklake.ship.completed",
+    group_id="auto-research",
+    profile="ai-sandbox",
+    region="eu-north-1",
+)
+events = consumer.poll()
+for event in events:
+    print(event["payload"]["table"], event["payload"]["rows_written"])
+
+# Commit offset (at-least-once delivery)
+if events:
+    consumer.commit(events[-1]["id"])
+```
+
 ## S3 layout
 
 ```
