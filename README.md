@@ -1,6 +1,6 @@
 # turbomsg
 
-S3-backed distributed message queue for Bun. No broker, no database — just S3.
+S3-backed distributed message queue and coordination primitives for Bun. No broker, no database — just S3.
 
 Inspired by Turbopuffer's architecture: use S3 as both the message bus and source of truth. Coordination happens via shared JSON files and S3's strong read-after-write consistency.
 
@@ -90,6 +90,130 @@ setInterval(async () => {
 }, 5000);
 ```
 
+### Distributed lock
+
+Coordinate multiple writers to a shared resource (e.g. a DuckDB file in S3) using TTL-based leases.
+
+```ts
+import { acquire } from "./index";
+
+const lease = await acquire({
+  name: "duckdb-main",
+  owner: "pipeline-a",
+  ttlSeconds: 30,
+  purpose: "append daily bars",
+});
+
+try {
+  // Download shared DuckDB, write to it...
+
+  // Taking longer than expected? Extend the lease:
+  await lease.extend(60);
+
+  // Continue working...
+
+  // Upload DuckDB back to S3
+} finally {
+  await lease.release();
+}
+```
+
+Multiple writers competing for the same lock will queue up — each retries with backoff until the lock becomes available or the timeout is reached.
+
+```ts
+// Writer B tries to acquire the same lock
+const lease = await acquire({
+  name: "duckdb-main",
+  owner: "pipeline-b",
+  ttlSeconds: 30,
+  purpose: "append sentiment scores",
+  waitMs: 120_000,  // wait up to 2 minutes
+  retryMs: 2_000,   // check every 2 seconds
+});
+```
+
+If a producer crashes without releasing, the TTL expires and the next writer steals the lock automatically.
+
+### Monitor and recover locks
+
+```ts
+import { inspect, forceBreak } from "./index";
+
+// Check who holds a lock
+const lock = await inspect("duckdb-main");
+if (lock) {
+  console.log(`Held by ${lock.owner}, expires ${lock.expiresAt}, expired: ${lock.expired}`);
+}
+
+// Manual recovery — force-break a stuck lock
+await forceBreak("duckdb-main");
+```
+
+### Python client
+
+A protocol-compatible Python client lives in `python/turbomsg_lock.py`. It reads and writes the same `locks/{name}.json` files, so Python and TypeScript writers safely coordinate.
+
+Requires: `boto3`
+
+```python
+from turbomsg_lock import acquire
+
+# Context manager — releases on exit
+with acquire(
+    bucket="my-queue-bucket",
+    name="duckdb-main",
+    owner="pipeline-a",
+    ttl_seconds=300,
+    purpose="append daily bars",
+    profile="ai-sandbox",
+    region="eu-north-1",
+) as lease:
+    # Download shared DuckDB, write to it...
+
+    # Taking longer than expected? Extend the lease:
+    lease.extend(600)
+
+    # Upload DuckDB back to S3
+```
+
+Manual acquire/release:
+
+```python
+from turbomsg_lock import acquire, inspect, force_break
+
+lease = acquire(
+    bucket="my-queue-bucket",
+    name="duckdb-main",
+    owner="pipeline-a",
+    ttl_seconds=30,
+    purpose="append daily bars",
+)
+try:
+    # ... do work ...
+    lease.extend(60)
+finally:
+    lease.release()
+
+# Monitor
+lock = inspect(bucket="my-queue-bucket", name="duckdb-main")
+# {'owner': 'pipeline-a', 'acquiredAt': '...', 'expiresAt': '...', 'expired': False}
+
+# Manual recovery
+force_break(bucket="my-queue-bucket", name="duckdb-main")
+```
+
+### Lock protocol
+
+Both the TypeScript and Python clients use the same protocol:
+
+1. **Lock file**: `locks/{name}.json` — a JSON object with `owner`, `acquiredAt`, `expiresAt`, `purpose`
+2. **Acquire**: Read lock. If missing or expired, write our state. Verify via read-after-write (S3 strong consistency)
+3. **Extend**: Verify ownership, overwrite with new `expiresAt`
+4. **Release**: Verify ownership, delete the lock file
+5. **TTL expiry**: If a writer crashes, the lock expires and the next writer steals it
+
+Any language can participate by implementing this protocol against the same S3 bucket.
+
 ## S3 layout
 
 ```
@@ -103,9 +227,11 @@ bucket/
 ├── offsets/
 │   └── order.created/
 │       └── billing-service.json              # consumer cursor
-└── heartbeats/
-    └── order.created/
-        └── billing-service.json              # liveness signal
+├── heartbeats/
+│   └── order.created/
+│       └── billing-service.json              # liveness signal
+└── locks/
+    └── duckdb-main.json                      # distributed lease
 ```
 
 ## API
@@ -137,6 +263,33 @@ bucket/
 | `commitOffset(lastId)` | Manually commit an offset |
 | `heartbeat()` | Update liveness status in S3 |
 
+### `Lock`
+
+| Function | Description |
+|----------|-------------|
+| `acquire(opts)` | Acquire a lease. Blocks until acquired or timeout. Returns a `LeaseHandle`. |
+| `inspect(name)` | Read lock state without acquiring. Returns owner, TTL, expired status. |
+| `forceBreak(name)` | Delete a lock. Use only for manual recovery. |
+
+**`LeaseHandle`**
+
+| Method | Description |
+|--------|-------------|
+| `extend(ttlSeconds?)` | Extend the TTL while working. Returns `false` if the lease was stolen. |
+| `release()` | Release the lock. Always call in a `finally` block. |
+| `state` | Current lock state (owner, acquiredAt, expiresAt, purpose). |
+
+**`AcquireOptions`**
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `name` | required | Lock name — maps to `locks/{name}.json` in S3 |
+| `owner` | required | Identifier for the lock holder |
+| `ttlSeconds` | 30 | Lease duration in seconds |
+| `purpose` | `""` | Description of what the lock is for |
+| `waitMs` | 60000 | Max time to wait for acquisition |
+| `retryMs` | 1000 | Retry interval while waiting |
+
 ## Design choices
 
 - **Zero dependencies** — Uses Bun's native `S3Client`, no aws-sdk
@@ -144,6 +297,8 @@ bucket/
 - **`startAfter` pagination** — Consumers only list keys newer than their offset (no full scans)
 - **At-least-once delivery** — Offset commits after processing; crashes may reprocess
 - **Stateless** — All state lives in S3; any process can pick up where another left off
+- **TTL-based leases** — Dead producers don't block the queue; locks expire and get stolen
+- **Lease extension** — Long-running writers heartbeat their TTL to avoid premature expiry
 
 ## Requirements
 
